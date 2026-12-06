@@ -1,0 +1,142 @@
+
+name: SIGNAL PRO VIP - Build APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Extract ZIP and Build APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Extract Signal PRO Project ZIP
+        run: |
+          mkdir -p extracted
+
+          ZIP_FILE="SIGNAL-PRO-COMBINED-FlowDesk-Coinversa.zip"
+
+          if [ ! -f "$ZIP_FILE" ]; then
+            echo "ERROR: Project ZIP not found!"
+            ls -la
+            exit 1
+          fi
+
+          unzip -q "$ZIP_FILE" -d extracted
+
+          PROJECT_DIR=$(find extracted -type f -name package.json \
+            -not -path '*/node_modules/*' \
+            -printf '%h\n' | head -n 1)
+
+          if [ -z "$PROJECT_DIR" ]; then
+            echo "ERROR: package.json not found inside ZIP"
+            exit 1
+          fi
+
+          echo "Project found: $PROJECT_DIR"
+
+          rsync -a \
+            --exclude='.git' \
+            --exclude='.github' \
+            "$PROJECT_DIR/" ./
+
+          test -f package.json
+
+      - name: Install Project Dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Install Capacitor Android
+        run: |
+          npm install @capacitor/core@^7 \
+            @capacitor/cli@^7 \
+            @capacitor/android@^7 \
+            --no-audit --no-fund
+
+      - name: Validate APP_URL
+        env:
+          APP_URL: ${{ vars.APP_URL }}
+        run: |
+          if [ -z "$APP_URL" ]; then
+            echo "ERROR: Add APP_URL in GitHub Actions Variables"
+            exit 1
+          fi
+
+          case "$APP_URL" in
+            https://*) echo "APP_URL verified" ;;
+            *) echo "APP_URL must start with https://"; exit 1 ;;
+          esac
+
+      - name: TypeScript Check
+        run: npm run typecheck
+
+      - name: Build Next.js
+        run: npm run build
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Create Capacitor Configuration
+        env:
+          APP_URL: ${{ vars.APP_URL }}
+        run: |
+          mkdir -p www
+
+          echo '<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"></head><body>Loading SIGNAL PRO...</body></html>' > www/index.html
+
+          node <<'NODE'
+          const fs = require('fs');
+
+          const config = {
+            appId: 'com.signalpro.vip',
+            appName: 'SIGNAL PRO VIP',
+            webDir: 'www',
+            server: {
+              url: process.env.APP_URL,
+              cleartext: false
+            }
+          };
+
+          fs.writeFileSync(
+            'capacitor.config.json',
+            JSON.stringify(config, null, 2)
+          );
+          NODE
+
+      - name: Add Android Platform
+        run: npx cap add android
+
+      - name: Sync Android
+        run: npx cap sync android
+
+      - name: Build Debug APK
+        working-directory: android
+        run: ./gradlew assembleDebug --no-daemon
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SIGNAL-PRO-VIP-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
